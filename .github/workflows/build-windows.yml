@@ -1,0 +1,56 @@
+name: Build Windows CursorReaderPC V3
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pyinstaller mss pillow numpy pyautogui keyboard sounddevice rapidocr-onnxruntime sherpa-onnx argostranslate
+
+      - name: Pre-download Offline Translate Models (EN->HI, JA->EN)
+        run: |
+          python -c "import argostranslate.package as p; p.update_package_index(); avail = p.get_available_packages(); [p.install_from_path(pkg.download()) for pkg in avail if (pkg.from_code, pkg.to_code) in {('en','hi'), ('ja','en')}]"
+          mkdir -p assets/argos
+          xcopy /E /I /Y "%USERPROFILE%\.local\share\argos-translate\packages" "assets\argos\packages"
+
+      - name: Download Kokoro (Smooth EN) & Piper (HI) Voices
+        shell: bash
+        run: |
+          mkdir -p assets/tts-hi assets/kokoro-en
+          curl -fL "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-hi_IN-rohan-medium.tar.bz2" -o hi.tar.bz2
+          tar -xjf hi.tar.bz2 -C assets/tts-hi --strip-components=1
+          rm hi.tar.bz2
+
+          curl -fL "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-en-v0_19.tar.bz2" -o kokoro.tar.bz2
+          tar -xjf kokoro.tar.bz2 -C assets/kokoro-en --strip-components=1
+          rm kokoro.tar.bz2
+
+      - name: Build Windows EXE (PyInstaller)
+        run: |
+          pyinstaller --noconfirm --onedir --noconsole --name CursorReaderPC_V3 `
+            --add-data "assets;assets" `
+            --collect-all rapidocr_onnxruntime `
+            --collect-all sherpa_onnx `
+            --collect-all argostranslate `
+            main.py
+
+      - name: Upload Windows Build
+        uses: actions/upload-artifact@v4
+        with:
+          name: CursorReaderPC-V3-Win64
+          path: dist/CursorReaderPC_V3/
