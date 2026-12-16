@@ -1,5 +1,6 @@
 import os
 import sys
+import glob
 import time
 import wave
 import ctypes
@@ -42,39 +43,42 @@ def log_msg(msg: str):
         pass
 
 
+def load_vits_tts(folder_rel: str):
+    folder = resource_path(folder_rel)
+    onnx_files = glob.glob(os.path.join(folder, "*.onnx"))
+    if not onnx_files:
+        raise FileNotFoundError(f"No .onnx found in {folder}")
+    return sherpa_onnx.OfflineTts(
+        sherpa_onnx.OfflineTtsConfig(
+            model=sherpa_onnx.OfflineTtsModelConfig(
+                vits=sherpa_onnx.OfflineTtsVitsModelConfig(
+                    model=onnx_files[0],
+                    tokens=os.path.join(folder, "tokens.txt"),
+                    data_dir=os.path.join(folder, "espeak-ng-data"),
+                    length_scale=1.06,
+                ),
+                num_threads=4,
+                provider="cpu",
+            )
+        )
+    )
+
+
 os.environ["ARGOS_PACKAGES_DIR"] = resource_path("assets/argos/packages")
 
 ocr = RapidOCR()
 
-tts_en = sherpa_onnx.OfflineTts(
-    sherpa_onnx.OfflineTtsConfig(
-        model=sherpa_onnx.OfflineTtsModelConfig(
-            kokoro=sherpa_onnx.OfflineTtsKokoroModelConfig(
-                model=resource_path("assets/kokoro-en/model.onnx"),
-                voices=resource_path("assets/kokoro-en/voices.bin"),
-                tokens=resource_path("assets/kokoro-en/tokens.txt"),
-                data_dir=resource_path("assets/kokoro-en/espeak-ng-data"),
-            ),
-            num_threads=4,
-            provider="cpu",
-        )
-    )
-)
+tts_en = None
+tts_hi = None
+try:
+    tts_en = load_vits_tts("assets/tts-en")
+except Exception as e:
+    log_msg(f"TTS EN load err: {e}")
 
-tts_hi = sherpa_onnx.OfflineTts(
-    sherpa_onnx.OfflineTtsConfig(
-        model=sherpa_onnx.OfflineTtsModelConfig(
-            vits=sherpa_onnx.OfflineTtsVitsModelConfig(
-                model=resource_path("assets/tts-hi/hi_IN-rohan-medium.onnx"),
-                tokens=resource_path("assets/tts-hi/tokens.txt"),
-                data_dir=resource_path("assets/tts-hi/espeak-ng-data"),
-                length_scale=1.06,
-            ),
-            num_threads=4,
-            provider="cpu",
-        )
-    )
-)
+try:
+    tts_hi = load_vits_tts("assets/tts-hi")
+except Exception as e:
+    log_msg(f"TTS HI load err: {e}")
 
 llm_instance = None
 llm_lock = threading.Lock()
@@ -157,6 +161,10 @@ def speak(text: str):
     try:
         use_hi = has_devanagari(text)
         engine = tts_hi if use_hi else tts_en
+        if engine is None:
+            speak_windows_fallback(text)
+            return
+
         audio = engine.generate(text, sid=0, speed=float(speech_speed))
         samples_list = getattr(audio, "samples", [])
         if not samples_list:
@@ -166,7 +174,7 @@ def speak(text: str):
 
         sr = int(getattr(audio, "sample_rate", 0) or 0)
         if sr <= 0:
-            sr = int(getattr(engine, "sample_rate", 0) or (22050 if use_hi else 24000))
+            sr = int(getattr(engine, "sample_rate", 0) or 22050)
 
         samples = np.clip(np.array(samples_list, dtype=np.float32), -1.0, 1.0)
         pcm = (samples * 32767.0).astype(np.int16)
@@ -413,7 +421,15 @@ class FloatingBubbleApp:
         box_w, box_h = 460, 340
         left = max(0, x - box_w // 2)
         top = max(0, y - box_h // 2)
-        threading.Thread(target=self.process_region, args=(left, top, box_w, box_h), daemon=True).start()
+        self.root.withdraw()
+        self.root.update()
+        time.sleep(0.08)
+        def _run():
+            try:
+                self.process_region(left, top, box_w, box_h)
+            finally:
+                self.root.after(0, self.root.deiconify)
+        threading.Thread(target=_run, daemon=True).start()
 
     def open_drag_box(self):
         self.root.withdraw()
