@@ -54,3 +54,4 @@ jobs:
         with:
           name: CursorReaderPC-V3-Win64
           path: dist/CursorReaderPC_V3/
+
