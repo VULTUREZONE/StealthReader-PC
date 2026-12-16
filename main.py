@@ -1,22 +1,39 @@
 import os
 import sys
 import time
+import wave
+import ctypes
+import tempfile
 import threading
 import tkinter as tk
+import winsound
 import numpy as np
 import mss
 import pyautogui
 import keyboard
-import sounddevice as sd
 from PIL import Image
 from rapidocr_onnxruntime import RapidOCR
 import sherpa_onnx
 import argostranslate.translate
 
+try:
+    ctypes.windll.shcore.SetProcessDpiAwareness(2)
+except Exception:
+    pass
+
 
 def resource_path(rel):
     base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
     return os.path.join(base, rel)
+
+
+def log_msg(msg: str):
+    try:
+        log_path = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "cursor_reader_log.txt")
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write(f"[{time.strftime('%H:%M:%S')}] {msg}\n")
+    except Exception:
+        pass
 
 
 os.environ["ARGOS_PACKAGES_DIR"] = resource_path("assets/argos/packages")
@@ -55,6 +72,7 @@ tts_hi = sherpa_onnx.OfflineTts(
 
 translate_enabled = False
 speak_lock = threading.Lock()
+tmp_wav_path = os.path.join(tempfile.gettempdir(), "cursor_reader_tts.wav")
 
 
 def has_japanese(text: str) -> bool:
@@ -74,58 +92,36 @@ def translate_if_needed(text: str) -> str:
             return argostranslate.translate.translate(en, "en", "hi")
         if not has_devanagari(text):
             return argostranslate.translate.translate(text, "en", "hi")
-    except Exception:
-        pass
+    except Exception as e:
+        log_msg(f"Translate err: {e}")
     return text
 
 
 def speak(text: str):
     if not text.strip():
         return
-    engine = tts_hi if has_devanagari(text) else tts_en
-    audio = engine.generate(text, sid=0, speed=1.0)
-    samples = np.array(audio.samples, dtype=np.float32)
-    with speak_lock:
-        sd.stop()
-        sd.play(samples, samplerate=audio.sample_rate)
-
-
-def process_region(left: int, top: int, width: int, height: int):
-    if width < 20 or height < 20:
-        return
-    with mss.mss() as sct:
-        mon = {"left": left, "top": top, "width": width, "height": height}
-        raw = sct.grab(mon)
-        img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
-        arr = np.array(img)
-
-    result, _ = ocr(arr)
-    del arr, img
-
-    if not result:
-        speak("No text found.")
-        return
-
-    lines = [item[1] for item in result if item[1].strip()]
-    raw_text = " ".join(lines).strip()
-    if not raw_text:
-        speak("No text found.")
-        return
-
-    final_text = translate_if_needed(raw_text)
-    speak(final_text)
-
-
-def read_at_cursor():
-    x, y = pyautogui.position()
-    box_w, box_h = 460, 340
-    left = max(0, x - box_w // 2)
-    top = max(0, y - box_h // 2)
-    threading.Thread(target=process_region, args=(left, top, box_w, box_h), daemon=True).start()
+    try:
+        engine = tts_hi if has_devanagari(text) else tts_en
+        audio = engine.generate(text, sid=0, speed=1.0)
+        samples = np.clip(np.array(audio.samples, dtype=np.float32), -1.0, 1.0)
+        pcm = (samples * 32767.0).astype(np.int16)
+        with speak_lock:
+            winsound.PlaySound(None, winsound.SND_PURGE)
+            with wave.open(tmp_wav_path, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(int(audio.sample_rate))
+                wf.writeframes(pcm.tobytes())
+            winsound.PlaySound(tmp_wav_path, winsound.SND_FILENAME | winsound.SND_ASYNC)
+    except Exception as e:
+        log_msg(f"Speak err: {e}")
 
 
 def stop_speech():
-    sd.stop()
+    try:
+        winsound.PlaySound(None, winsound.SND_PURGE)
+    except Exception:
+        pass
 
 
 class FloatingBubbleApp:
@@ -141,11 +137,14 @@ class FloatingBubbleApp:
         self.drag_y = 0
         self.moved = False
 
-        self.container = tk.Frame(self.root, bg="#0B131E", highlightbackground="#00E5FF", highlightthickness=2)
-        self.container.pack()
+        self.outer = tk.Frame(self.root, bg="#0B131E", highlightbackground="#00E5FF", highlightthickness=2)
+        self.outer.pack()
+
+        self.top_row = tk.Frame(self.outer, bg="#0B131E")
+        self.top_row.pack(fill=tk.X)
 
         self.bubble_btn = tk.Label(
-            self.container,
+            self.top_row,
             text="ON",
             fg="#00E5FF",
             bg="#0B131E",
@@ -156,7 +155,13 @@ class FloatingBubbleApp:
         )
         self.bubble_btn.pack(side=tk.LEFT, padx=2, pady=2)
 
-        self.bar = tk.Frame(self.container, bg="#0B131E")
+        self.bar = tk.Frame(self.top_row, bg="#0B131E")
+
+        self.btn_read = tk.Button(
+            self.bar, text="READ", bg="#0277BD", fg="white", bd=0, padx=8, pady=4,
+            font=("Segoe UI", 9, "bold"), command=self.read_at_cursor
+        )
+        self.btn_read.pack(side=tk.LEFT, padx=2)
 
         self.btn_box = tk.Button(
             self.bar, text="BOX", bg="#00838F", fg="white", bd=0, padx=8, pady=4,
@@ -182,17 +187,39 @@ class FloatingBubbleApp:
         )
         self.btn_exit.pack(side=tk.LEFT, padx=2)
 
+        self.status_lbl = tk.Label(
+            self.outer,
+            text="F8 = Cursor Read | Click BOX",
+            fg="#90CAF9",
+            bg="#0B131E",
+            font=("Segoe UI", 8),
+            anchor="w",
+            padx=6,
+            pady=2,
+        )
+
         self.bubble_btn.bind("<ButtonPress-1>", self.on_press)
         self.bubble_btn.bind("<B1-Motion>", self.on_drag)
         self.bubble_btn.bind("<ButtonRelease-1>", self.on_release)
 
-        keyboard.add_hotkey("alt+r", read_at_cursor)
-        keyboard.add_hotkey("alt+d", lambda: self.root.after(0, self.open_drag_box))
-        keyboard.add_hotkey("alt+t", lambda: self.root.after(0, self.toggle_tr))
-        keyboard.add_hotkey("alt+x", stop_speech)
+        for hk, fn in [
+            ("f8", lambda: self.root.after(0, self.read_at_cursor)),
+            ("ctrl+shift+r", lambda: self.root.after(0, self.read_at_cursor)),
+            ("f9", lambda: self.root.after(0, self.open_drag_box)),
+            ("f10", lambda: self.root.after(0, self.toggle_tr)),
+            ("esc", stop_speech),
+        ]:
+            try:
+                keyboard.add_hotkey(hk, fn)
+            except Exception as e:
+                log_msg(f"Hotkey {hk} err: {e}")
 
         threading.Thread(target=lambda: speak("Ready."), daemon=True).start()
         self.root.mainloop()
+
+    def set_status(self, msg: str):
+        short = msg if len(msg) <= 45 else msg[:42] + "..."
+        self.root.after(0, lambda: self.status_lbl.config(text=short))
 
     def on_press(self, event):
         self.drag_x = event.x_root
@@ -215,8 +242,10 @@ class FloatingBubbleApp:
             self.expanded = not self.expanded
             if self.expanded:
                 self.bar.pack(side=tk.LEFT, padx=2)
+                self.status_lbl.pack(fill=tk.X)
             else:
                 self.bar.pack_forget()
+                self.status_lbl.pack_forget()
 
     def toggle_tr(self):
         global translate_enabled
@@ -224,17 +253,66 @@ class FloatingBubbleApp:
         if translate_enabled:
             self.btn_tr.config(text="TR:ON", bg="#2E7D32")
             self.bubble_btn.config(text="ON\nTR", fg="#00E676")
+            self.set_status("Translate ON (HI)")
         else:
             self.btn_tr.config(text="TR:OFF", bg="#1D3557")
             self.bubble_btn.config(text="ON", fg="#00E5FF")
+            self.set_status("Translate OFF")
+
+    def process_region(self, left: int, top: int, width: int, height: int):
+        try:
+            if width < 15 or height < 15:
+                self.set_status("Box too small")
+                return
+            self.set_status("Reading...")
+            with mss.mss() as sct:
+                mon = {"left": int(left), "top": int(top), "width": int(width), "height": int(height)}
+                raw = sct.grab(mon)
+                img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+                arr = np.array(img)
+
+            result, _ = ocr(arr)
+            del arr, img
+
+            if not result:
+                self.set_status("No text found")
+                speak("No text found.")
+                return
+
+            lines = [item[1] for item in result if item[1].strip()]
+            raw_text = " ".join(lines).strip()
+            if not raw_text:
+                self.set_status("No text found")
+                speak("No text found.")
+                return
+
+            final_text = translate_if_needed(raw_text)
+            self.set_status(final_text)
+            speak(final_text)
+        except Exception as e:
+            log_msg(f"Process err: {e}")
+            self.set_status(f"Err: {e}")
+
+    def read_at_cursor(self):
+        x, y = pyautogui.position()
+        box_w, box_h = 460, 340
+        left = max(0, x - box_w // 2)
+        top = max(0, y - box_h // 2)
+        threading.Thread(target=self.process_region, args=(left, top, box_w, box_h), daemon=True).start()
 
     def open_drag_box(self):
         self.root.withdraw()
+        self.root.update()
+
         overlay = tk.Toplevel()
-        overlay.attributes("-fullscreen", True)
+        overlay.overrideredirect(True)
+        sw = overlay.winfo_screenwidth()
+        sh = overlay.winfo_screenheight()
+        overlay.geometry(f"{sw}x{sh}+0+0")
         overlay.attributes("-alpha", 0.25)
         overlay.attributes("-topmost", True)
         overlay.configure(bg="black")
+        overlay.focus_force()
 
         canvas = tk.Canvas(overlay, cursor="cross", bg="black", highlightthickness=0)
         canvas.pack(fill=tk.BOTH, expand=True)
@@ -242,22 +320,22 @@ class FloatingBubbleApp:
         state = {"x0": 0, "y0": 0, "rect": None}
 
         def down(e):
-            state["x0"], state["y0"] = e.x, e.y
+            state["x0"], state["y0"] = e.x_root, e.y_root
             state["rect"] = canvas.create_rectangle(e.x, e.y, e.x, e.y, outline="#00E5FF", width=3)
 
         def move(e):
             if state["rect"]:
-                canvas.coords(state["rect"], state["x0"], state["y0"], e.x, e.y)
+                canvas.coords(state["rect"], state["x0"], state["y0"], e.x_root, e.y_root)
 
         def up(e):
-            x1, y1 = min(state["x0"], e.x), min(state["y0"], e.y)
-            x2, y2 = max(state["x0"], e.x), max(state["y0"], e.y)
+            x1, y1 = min(state["x0"], e.x_root), min(state["y0"], e.y_root)
+            x2, y2 = max(state["x0"], e.x_root), max(state["y0"], e.y_root)
             overlay.destroy()
             self.root.deiconify()
             self.root.update()
-            time.sleep(0.08)
+            time.sleep(0.15)
             threading.Thread(
-                target=process_region, args=(x1, y1, x2 - x1, y2 - y1), daemon=True
+                target=self.process_region, args=(x1, y1, x2 - x1, y2 - y1), daemon=True
             ).start()
 
         def cancel(_e):

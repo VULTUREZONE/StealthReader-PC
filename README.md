@@ -1,9 +1,8 @@
-# CursorReaderPC V3 — Floating Bubble (100% Offline)
+# CursorReaderPC V4 — Fixed Audio, Box & RTX 3060 Hotkeys
 
-- **Floating `ON` Bubble**: Screen par kahin bhi upar-neeche drag karo.
-- **Click Bubble**: `BOX` | `TR:ON/OFF` | `STOP` | `X`
+- **Floating `ON` Bubble**: Drag anywhere. Click `ON` -> `READ` | `BOX` | `TR:OFF/ON` | `STOP` | `X`.
 - **Shortcuts**:
-  - `Alt + R` : Mouse cursor ke aas-paas padhega
-  - `Alt + D` : Mouse se Box drag karke padhega
-  - `Alt + T` : Translate ON / OFF
-  - `Alt + X` : Stop speaking
+  - `F8` (or `Ctrl + Shift + R`) : Read near mouse cursor (changed from `Alt+R` because NVIDIA Overlay uses `Alt+R`)
+  - `F9` : Drag Box on screen
+  - `F10` : Translate ON / OFF
+  - `Esc` : Stop speaking
