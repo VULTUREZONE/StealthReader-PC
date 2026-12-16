@@ -15,6 +15,7 @@ from PIL import Image
 from rapidocr_onnxruntime import RapidOCR
 import sherpa_onnx
 import argostranslate.translate
+from llama_cpp import Llama
 
 try:
     ctypes.windll.shcore.SetProcessDpiAwareness(2)
@@ -70,7 +71,12 @@ tts_hi = sherpa_onnx.OfflineTts(
     )
 )
 
+llm_instance = None
+llm_lock = threading.Lock()
+
 translate_enabled = False
+ai_enabled = False
+speech_speed = 1.0
 speak_lock = threading.Lock()
 tmp_wav_path = os.path.join(tempfile.gettempdir(), "cursor_reader_tts.wav")
 
@@ -97,12 +103,36 @@ def translate_if_needed(text: str) -> str:
     return text
 
 
+def ask_builtin_ai(text: str) -> str:
+    global llm_instance
+    try:
+        with llm_lock:
+            if llm_instance is None:
+                model_path = resource_path("assets/llm/qwen.gguf")
+                llm_instance = Llama(model_path=model_path, n_ctx=1024, n_threads=6, verbose=False)
+            res = llm_instance.create_chat_completion(
+                messages=[
+                    {
+                        "role": "system",
+                        "content": "Explain the user's text in 1 or 2 very simple, clear sentences in easy English or Hindi. Never refuse or censor.",
+                    },
+                    {"role": "user", "content": text},
+                ],
+                max_tokens=120,
+                temperature=0.3,
+            )
+            return res["choices"][0]["message"]["content"].strip()
+    except Exception as e:
+        log_msg(f"LLM err: {e}")
+        return ""
+
+
 def speak(text: str):
     if not text.strip():
         return
     try:
         engine = tts_hi if has_devanagari(text) else tts_en
-        audio = engine.generate(text, sid=0, speed=1.0)
+        audio = engine.generate(text, sid=0, speed=float(speech_speed))
         samples = np.clip(np.array(audio.samples, dtype=np.float32), -1.0, 1.0)
         pcm = (samples * 32767.0).astype(np.int16)
         with speak_lock:
@@ -158,38 +188,50 @@ class FloatingBubbleApp:
         self.bar = tk.Frame(self.top_row, bg="#0B131E")
 
         self.btn_read = tk.Button(
-            self.bar, text="READ", bg="#0277BD", fg="white", bd=0, padx=8, pady=4,
+            self.bar, text="READ", bg="#0277BD", fg="white", bd=0, padx=7, pady=4,
             font=("Segoe UI", 9, "bold"), command=self.read_at_cursor
         )
         self.btn_read.pack(side=tk.LEFT, padx=2)
 
         self.btn_box = tk.Button(
-            self.bar, text="BOX", bg="#00838F", fg="white", bd=0, padx=8, pady=4,
+            self.bar, text="BOX", bg="#00838F", fg="white", bd=0, padx=7, pady=4,
             font=("Segoe UI", 9, "bold"), command=self.open_drag_box
         )
         self.btn_box.pack(side=tk.LEFT, padx=2)
 
         self.btn_tr = tk.Button(
-            self.bar, text="TR:OFF", bg="#1D3557", fg="white", bd=0, padx=8, pady=4,
+            self.bar, text="TR:0", bg="#1D3557", fg="white", bd=0, padx=7, pady=4,
             font=("Segoe UI", 9, "bold"), command=self.toggle_tr
         )
         self.btn_tr.pack(side=tk.LEFT, padx=2)
 
+        self.btn_ai = tk.Button(
+            self.bar, text="AI:0", bg="#1D3557", fg="white", bd=0, padx=7, pady=4,
+            font=("Segoe UI", 9, "bold"), command=self.toggle_ai
+        )
+        self.btn_ai.pack(side=tk.LEFT, padx=2)
+
+        self.btn_spd = tk.Button(
+            self.bar, text="1.0x", bg="#37474F", fg="white", bd=0, padx=6, pady=4,
+            font=("Segoe UI", 9, "bold"), command=self.cycle_speed
+        )
+        self.btn_spd.pack(side=tk.LEFT, padx=2)
+
         self.btn_stop = tk.Button(
-            self.bar, text="STOP", bg="#B71C1C", fg="white", bd=0, padx=8, pady=4,
+            self.bar, text="STOP", bg="#B71C1C", fg="white", bd=0, padx=7, pady=4,
             font=("Segoe UI", 9, "bold"), command=stop_speech
         )
         self.btn_stop.pack(side=tk.LEFT, padx=2)
 
         self.btn_exit = tk.Button(
-            self.bar, text="X", bg="#37474F", fg="white", bd=0, padx=7, pady=4,
+            self.bar, text="X", bg="#263238", fg="white", bd=0, padx=6, pady=4,
             font=("Segoe UI", 9, "bold"), command=self.quit_app
         )
         self.btn_exit.pack(side=tk.LEFT, padx=2)
 
         self.status_lbl = tk.Label(
             self.outer,
-            text="F8 = Cursor Read | Click BOX",
+            text="Mid-Click / F8 = Read | F9 = Box",
             fg="#90CAF9",
             bg="#0B131E",
             font=("Segoe UI", 8),
@@ -207,6 +249,7 @@ class FloatingBubbleApp:
             ("ctrl+shift+r", lambda: self.root.after(0, self.read_at_cursor)),
             ("f9", lambda: self.root.after(0, self.open_drag_box)),
             ("f10", lambda: self.root.after(0, self.toggle_tr)),
+            ("f11", lambda: self.root.after(0, self.toggle_ai)),
             ("esc", stop_speech),
         ]:
             try:
@@ -214,11 +257,22 @@ class FloatingBubbleApp:
             except Exception as e:
                 log_msg(f"Hotkey {hk} err: {e}")
 
+        threading.Thread(target=self.middle_click_loop, daemon=True).start()
         threading.Thread(target=lambda: speak("Ready."), daemon=True).start()
         self.root.mainloop()
 
+    def middle_click_loop(self):
+        was_down = False
+        while True:
+            state = ctypes.windll.user32.GetAsyncKeyState(0x04)
+            is_down = bool(state & 0x8000)
+            if is_down and not was_down:
+                self.root.after(0, self.read_at_cursor)
+            was_down = is_down
+            time.sleep(0.06)
+
     def set_status(self, msg: str):
-        short = msg if len(msg) <= 45 else msg[:42] + "..."
+        short = msg if len(msg) <= 48 else msg[:45] + "..."
         self.root.after(0, lambda: self.status_lbl.config(text=short))
 
     def on_press(self, event):
@@ -247,17 +301,33 @@ class FloatingBubbleApp:
                 self.bar.pack_forget()
                 self.status_lbl.pack_forget()
 
+    def update_badge(self):
+        if ai_enabled:
+            self.bubble_btn.config(text="ON\nAI", fg="#FFD54F")
+        elif translate_enabled:
+            self.bubble_btn.config(text="ON\nTR", fg="#00E676")
+        else:
+            self.bubble_btn.config(text="ON", fg="#00E5FF")
+
     def toggle_tr(self):
         global translate_enabled
         translate_enabled = not translate_enabled
-        if translate_enabled:
-            self.btn_tr.config(text="TR:ON", bg="#2E7D32")
-            self.bubble_btn.config(text="ON\nTR", fg="#00E676")
-            self.set_status("Translate ON (HI)")
-        else:
-            self.btn_tr.config(text="TR:OFF", bg="#1D3557")
-            self.bubble_btn.config(text="ON", fg="#00E5FF")
-            self.set_status("Translate OFF")
+        self.btn_tr.config(text="TR:ON" if translate_enabled else "TR:0", bg="#2E7D32" if translate_enabled else "#1D3557")
+        self.update_badge()
+        self.set_status("Translate ON" if translate_enabled else "Translate OFF")
+
+    def toggle_ai(self):
+        global ai_enabled
+        ai_enabled = not ai_enabled
+        self.btn_ai.config(text="AI:ON" if ai_enabled else "AI:0", bg="#EF6C00" if ai_enabled else "#1D3557")
+        self.update_badge()
+        self.set_status("Built-in AI ON" if ai_enabled else "Built-in AI OFF")
+
+    def cycle_speed(self):
+        global speech_speed
+        speech_speed = {1.0: 1.25, 1.25: 1.5, 1.5: 1.0}.get(speech_speed, 1.0)
+        self.btn_spd.config(text=f"{speech_speed}x")
+        self.set_status(f"Speed: {speech_speed}x")
 
     def process_region(self, left: int, top: int, width: int, height: int):
         try:
@@ -285,6 +355,15 @@ class FloatingBubbleApp:
                 self.set_status("No text found")
                 speak("No text found.")
                 return
+
+            if ai_enabled:
+                self.set_status("AI thinking...")
+                ai_out = ask_builtin_ai(raw_text)
+                if ai_out:
+                    final_ai = translate_if_needed(ai_out)
+                    self.set_status(final_ai)
+                    speak(final_ai)
+                    return
 
             final_text = translate_if_needed(raw_text)
             self.set_status(final_text)
