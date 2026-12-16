@@ -5,6 +5,7 @@ import wave
 import ctypes
 import tempfile
 import threading
+import subprocess
 import tkinter as tk
 import winsound
 import numpy as np
@@ -15,7 +16,11 @@ from PIL import Image
 from rapidocr_onnxruntime import RapidOCR
 import sherpa_onnx
 import argostranslate.translate
-from llama_cpp import Llama
+
+try:
+    from llama_cpp import Llama
+except Exception:
+    Llama = None
 
 try:
     ctypes.windll.shcore.SetProcessDpiAwareness(2)
@@ -105,10 +110,14 @@ def translate_if_needed(text: str) -> str:
 
 def ask_builtin_ai(text: str) -> str:
     global llm_instance
+    if Llama is None:
+        return ""
+    model_path = resource_path("assets/llm/qwen.gguf")
+    if not os.path.exists(model_path):
+        return ""
     try:
         with llm_lock:
             if llm_instance is None:
-                model_path = resource_path("assets/llm/qwen.gguf")
                 llm_instance = Llama(model_path=model_path, n_ctx=1024, n_threads=6, verbose=False)
             res = llm_instance.create_chat_completion(
                 messages=[
@@ -127,24 +136,51 @@ def ask_builtin_ai(text: str) -> str:
         return ""
 
 
+def speak_windows_fallback(text: str):
+    try:
+        safe = text.replace('"', " ").replace("'", " ")
+        cmd = (
+            "Add-Type -AssemblyName System.Speech; "
+            f"(New-Object System.Speech.Synthesis.SpeechSynthesizer).Speak('{safe}')"
+        )
+        subprocess.Popen(
+            ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", cmd],
+            creationflags=0x08000000,
+        )
+    except Exception as e:
+        log_msg(f"WinTTS err: {e}")
+
+
 def speak(text: str):
     if not text.strip():
         return
     try:
-        engine = tts_hi if has_devanagari(text) else tts_en
+        use_hi = has_devanagari(text)
+        engine = tts_hi if use_hi else tts_en
         audio = engine.generate(text, sid=0, speed=float(speech_speed))
-        samples = np.clip(np.array(audio.samples, dtype=np.float32), -1.0, 1.0)
+        samples_list = getattr(audio, "samples", [])
+        if not samples_list:
+            log_msg(f"0 samples for: {text[:40]}")
+            speak_windows_fallback(text)
+            return
+
+        sr = int(getattr(audio, "sample_rate", 0) or 0)
+        if sr <= 0:
+            sr = int(getattr(engine, "sample_rate", 0) or (22050 if use_hi else 24000))
+
+        samples = np.clip(np.array(samples_list, dtype=np.float32), -1.0, 1.0)
         pcm = (samples * 32767.0).astype(np.int16)
         with speak_lock:
             winsound.PlaySound(None, winsound.SND_PURGE)
             with wave.open(tmp_wav_path, "wb") as wf:
                 wf.setnchannels(1)
                 wf.setsampwidth(2)
-                wf.setframerate(int(audio.sample_rate))
+                wf.setframerate(sr)
                 wf.writeframes(pcm.tobytes())
             winsound.PlaySound(tmp_wav_path, winsound.SND_FILENAME | winsound.SND_ASYNC)
     except Exception as e:
         log_msg(f"Speak err: {e}")
+        speak_windows_fallback(text)
 
 
 def stop_speech():
