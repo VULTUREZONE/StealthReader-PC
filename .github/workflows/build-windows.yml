@@ -23,10 +23,16 @@ jobs:
           pip install pyinstaller mss pillow numpy pyautogui keyboard sounddevice rapidocr-onnxruntime sherpa-onnx argostranslate
 
       - name: Pre-download Offline Translate Models (EN->HI, JA->EN)
+        shell: python
         run: |
-          python -c "import argostranslate.package as p; p.update_package_index(); avail = p.get_available_packages(); [p.install_from_path(pkg.download()) for pkg in avail if (pkg.from_code, pkg.to_code) in {('en','hi'), ('ja','en')}]"
-          mkdir -p assets/argos
-          xcopy /E /I /Y "%USERPROFILE%\.local\share\argos-translate\packages" "assets\argos\packages"
+          import os, shutil, argostranslate.package as p, argostranslate.settings as s
+          p.update_package_index()
+          avail = p.get_available_packages()
+          for pkg in avail:
+              if (pkg.from_code, pkg.to_code) in {("en", "hi"), ("ja", "en")}:
+                  p.install_from_path(pkg.download())
+          os.makedirs("assets/argos", exist_ok=True)
+          shutil.copytree(s.package_data_dir, "assets/argos/packages", dirs_exist_ok=True)
 
       - name: Download Kokoro (Smooth EN) & Piper (HI) Voices
         shell: bash
@@ -41,13 +47,7 @@ jobs:
           rm kokoro.tar.bz2
 
       - name: Build Windows EXE (PyInstaller)
-        run: |
-          pyinstaller --noconfirm --onedir --noconsole --name CursorReaderPC_V3 `
-            --add-data "assets;assets" `
-            --collect-all rapidocr_onnxruntime `
-            --collect-all sherpa_onnx `
-            --collect-all argostranslate `
-            main.py
+        run: pyinstaller --noconfirm --onedir --noconsole --name CursorReaderPC_V3 --add-data "assets;assets" --collect-all rapidocr_onnxruntime --collect-all sherpa_onnx --collect-all argostranslate main.py
 
       - name: Upload Windows Build
         uses: actions/upload-artifact@v4
